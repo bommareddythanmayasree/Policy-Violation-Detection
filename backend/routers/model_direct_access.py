@@ -1,0 +1,458 @@
+"""
+Direct Model Access Router
+Provides OpenAI-compatible API for direct model access without guardrails.
+For privacy: only tracks usage count, never stores actual content.
+"""
+from fastapi import APIRouter, HTTPException, Request, Depends
+from fastapi.responses import StreamingResponse, JSONResponse
+from typing import Optional, List, Dict, Any, Union
+from pydantic import BaseModel, Field
+import httpx
+import json
+import time
+from datetime import date
+
+from config import settings
+from utils.logger import setup_logger
+from database.connection import get_admin_db
+from database.models import Tenant, DetectionResult
+from sqlalchemy import func
+from services.billing_service import BillingService
+
+logger = setup_logger()
+router = APIRouter(tags=["Direct Model Access"])
+billing_service = BillingService()
+
+
+class ChatMessage(BaseModel):
+    """Chat message format (OpenAI-compatible)"""
+    role: str
+    content: Union[str, List[Dict[str, Any]]]
+
+
+class ChatCompletionRequest(BaseModel):
+    """Chat completion request (OpenAI-compatible)"""
+    model: str
+    messages: List[ChatMessage]
+    temperature: Optional[float] = Field(default=0.7, ge=0, le=2)
+    top_p: Optional[float] = Field(default=0.9, ge=0, le=1)
+    max_tokens: Optional[int] = Field(default=None, ge=1)
+    stream: Optional[bool] = False
+    # Additional parameters
+    frequency_penalty: Optional[float] = Field(default=0, ge=-2, le=2)
+    presence_penalty: Optional[float] = Field(default=0, ge=-2, le=2)
+    stop: Optional[Union[str, List[str]]] = None
+    n: Optional[int] = Field(default=1, ge=1)
+
+
+async def verify_model_api_key(request: Request) -> dict:
+    """
+    Verify model API key from Authorization header.
+    Returns tenant info if valid, raises HTTPException if invalid.
+    """
+    auth_header = request.headers.get('authorization')
+
+    if not auth_header or not auth_header.startswith('Bearer '):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid Authorization header. Expected: Bearer sk-xxai-model-..."
+        )
+
+    token = auth_header.split(' ')[1]
+
+    # Verify token format (should start with sk-xxai-model-)
+    if not token.startswith('sk-xxai-model-'):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid model API key format. Expected: sk-xxai-model-..."
+        )
+
+    # Look up tenant by model_api_key
+    db = next(get_admin_db())
+    try:
+        tenant = db.query(Tenant).filter(Tenant.model_api_key == token).first()
+
+        if not tenant:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid model API key"
+            )
+
+        # Check subscription status for SaaS mode
+        # In enterprise mode (private deployment), subscription check is skipped
+        if settings.is_saas_mode:
+            # Super admins always have access
+            if not tenant.is_super_admin:
+                # Check if user has an active subscription
+                subscription = billing_service.get_subscription(str(tenant.id), db)
+
+                # Verify subscription is active
+                if not subscription or subscription.subscription_type != 'subscribed':
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Direct model access requires an active subscription. Please subscribe at the platform."
+                    )
+
+                # Check if subscription has expired
+                from datetime import datetime, timezone
+                current_time = datetime.now(timezone.utc)
+                if subscription.subscription_expires_at and subscription.subscription_expires_at < current_time:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Your subscription has expired. Please renew your subscription to continue using direct model access."
+                    )
+
+                logger.info(f"Subscription verified for tenant {tenant.email} (SaaS mode)")
+        else:
+            logger.debug(f"Subscription check skipped for tenant {tenant.email} (Enterprise mode)")
+
+        return {
+            "tenant_id": str(tenant.id),
+            "email": tenant.email,
+            "model_api_key": token
+        }
+    finally:
+        db.close()
+
+
+async def track_direct_model_access(
+    tenant_id: str,
+    model_name: str,
+    request_content: str,
+    ip_address: str = None,
+    user_agent: str = None
+):
+    """
+    Track direct model access by creating a DetectionResult record with is_direct_model_access=True.
+    This merges counting with regular guardrail calls to check against monthly subscription limits.
+
+    For privacy: stores minimal information, primarily for counting usage.
+    """
+    import uuid
+
+    db = next(get_admin_db())
+    try:
+        # Create a detection result record for direct model access
+        # Note: application_id is nullable since direct model access uses model_api_key (tenant-level)
+        detection_result = DetectionResult(
+            request_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            application_id=None,  # Direct model access is tenant-level, not application-specific
+            content=f"[Direct Model Access: {model_name}]",  # Minimal placeholder, not actual content for privacy
+            is_direct_model_access=True,  # Mark as direct model access
+            suggest_action='pass',  # Not a guardrail check, always "pass"
+            suggest_answer=None,
+            hit_keywords=None,
+            model_response=None,
+            security_risk_level='no_risk',
+            security_categories=[],
+            compliance_risk_level='no_risk',
+            compliance_categories=[],
+            data_risk_level='no_risk',
+            data_categories=[],
+            has_image=False,
+            image_count=0,
+            image_paths=[],
+            ip_address=ip_address,
+            user_agent=user_agent
+        )
+
+        db.add(detection_result)
+        db.commit()
+        logger.info(f"Tracked direct model access: tenant={tenant_id}, model={model_name}")
+
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Failed to track direct model access: {e}")
+        # Don't fail the request if tracking fails
+    finally:
+        db.close()
+
+
+def get_model_config(model_name: str) -> dict:
+    """
+    Get the complete model configuration (URL, API Key, Model Name) based on the requested model.
+    Maps tenant-requested model names to actual backend model configurations.
+
+    The three backend models are:
+    1. GUARDRAILS_MODEL_NAME - OpenGuardrails-Text (text detection model)
+    2. GUARDRAILS_VL_MODEL_NAME - OpenGuardrails-VL (vision-language model)
+    3. EMBEDDING_MODEL_NAME - OpenGuardrails-Embedding (embedding model)
+
+    Returns:
+        dict with keys: api_url, api_key, model_name
+    """
+    model_name_lower = model_name.lower()
+
+    # OpenGuardrails-Text model (guardrails detection model)
+    if 'openguardrails-text' in model_name_lower or 'guardrails-text' in model_name_lower:
+        return {
+            'api_url': settings.guardrails_model_api_url,
+            'api_key': settings.guardrails_model_api_key,
+            'model_name': settings.guardrails_model_name
+        }
+
+    # OpenGuardrails-VL model (vision-language model)
+    elif 'openguardrails-vl' in model_name_lower or 'guardrails-vl' in model_name_lower:
+        return {
+            'api_url': settings.guardrails_vl_model_api_url,
+            'api_key': settings.guardrails_vl_model_api_key,
+            'model_name': settings.guardrails_vl_model_name
+        }
+
+    # Embedding model (bge-m3 or similar)
+    elif 'bge-m3' in model_name_lower or 'bge' in model_name_lower or 'embedding' in model_name_lower:
+        return {
+            'api_url': settings.embedding_api_base_url,
+            'api_key': settings.embedding_api_key,
+            'model_name': settings.embedding_model_name
+        }
+
+    # Default to guardrails text model
+    else:
+        logger.warning(f"Unknown model '{model_name}', defaulting to guardrails text model")
+        return {
+            'api_url': settings.guardrails_model_api_url,
+            'api_key': settings.guardrails_model_api_key,
+            'model_name': settings.guardrails_model_name
+        }
+
+
+@router.post("/model/chat/completions")
+async def model_chat_completions(
+    request_data: ChatCompletionRequest,
+    request: Request,
+    auth_context: dict = Depends(verify_model_api_key)
+):
+    """
+    OpenAI-compatible chat completions endpoint for direct model access.
+
+    PRIVACY NOTICE: This endpoint does NOT store message content.
+    Only usage statistics (count, tokens) are tracked for billing.
+
+    Supported models:
+    - OpenGuardrails-Text (guardrails detection model)
+    - bge-m3 (embedding model)
+    - Future: vision models
+
+    Example usage:
+    ```python
+    from openai import OpenAI
+
+    client = OpenAI(
+        base_url="https://api.openguardrails.com/v1/",
+        api_key="sk-xxai-model-..."
+    )
+
+    response = client.chat.completions.create(
+        model="OpenGuardrails-Text",
+        messages=[{"role": "user", "content": "Hello"}]
+    )
+    ```
+    """
+    tenant_id = auth_context["tenant_id"]
+    requested_model_name = request_data.model
+
+    # Extract IP address and user agent for tracking
+    ip_address = request.client.host if request.client else None
+    user_agent = request.headers.get('user-agent')
+
+    logger.info(f"Direct model access: tenant={tenant_id}, model={requested_model_name}, stream={request_data.stream}")
+
+    # Get complete model configuration (URL, API Key, Model Name)
+    model_config = get_model_config(requested_model_name)
+    model_api_url = model_config['api_url']
+    model_api_key = model_config['api_key']
+    backend_model_name = model_config['model_name']
+
+    # Prepare auth header for upstream model (use the correct API key for this model)
+    upstream_headers = {
+        "Authorization": f"Bearer {model_api_key}",
+        "Content-Type": "application/json"
+    }
+
+    # Prepare request for upstream model (use the backend model name)
+    upstream_request = {
+        "model": backend_model_name,
+        "messages": [
+            {"role": msg.role, "content": msg.content}
+            for msg in request_data.messages
+        ],
+        "temperature": request_data.temperature,
+        "top_p": request_data.top_p,
+        "stream": request_data.stream,
+    }
+
+    # Add optional parameters
+    if request_data.max_tokens:
+        upstream_request["max_tokens"] = request_data.max_tokens
+    if request_data.frequency_penalty:
+        upstream_request["frequency_penalty"] = request_data.frequency_penalty
+    if request_data.presence_penalty:
+        upstream_request["presence_penalty"] = request_data.presence_penalty
+    if request_data.stop:
+        upstream_request["stop"] = request_data.stop
+    if request_data.n:
+        upstream_request["n"] = request_data.n
+
+    try:
+        # Make request to upstream model
+        if request_data.stream:
+            # Streaming response
+            async def stream_response():
+                input_tokens = 0
+                output_tokens = 0
+
+                # Create client inside stream_response to keep it alive during streaming
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{model_api_url}/chat/completions",
+                        json=upstream_request,
+                        headers=upstream_headers
+                    ) as response:
+                        response.raise_for_status()
+
+                        async for chunk in response.aiter_text():
+                            if chunk.strip():
+                                yield chunk
+
+                                # Try to extract token usage from chunk
+                                try:
+                                    if chunk.startswith("data: ") and not chunk.startswith("data: [DONE]"):
+                                        data = json.loads(chunk[6:])
+                                        if "usage" in data:
+                                            input_tokens = data["usage"].get("prompt_tokens", 0)
+                                            output_tokens = data["usage"].get("completion_tokens", 0)
+                                except:
+                                    pass
+
+                # Track direct model access after streaming completes
+                await track_direct_model_access(
+                    tenant_id=tenant_id,
+                    model_name=requested_model_name,
+                    request_content="[streaming]",
+                    ip_address=ip_address,
+                    user_agent=user_agent
+                )
+
+            return StreamingResponse(
+                stream_response(),
+                media_type="text/event-stream"
+            )
+        else:
+            # Non-streaming response
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                response = await client.post(
+                    f"{model_api_url}/chat/completions",
+                    json=upstream_request,
+                    headers=upstream_headers
+                )
+                response.raise_for_status()
+                response_data = response.json()
+
+                # Track direct model access
+                await track_direct_model_access(
+                    tenant_id=tenant_id,
+                    model_name=requested_model_name,
+                    request_content="[non-streaming]",
+                    ip_address=ip_address,
+                    user_agent=user_agent
+                )
+
+                return JSONResponse(content=response_data)
+
+    except httpx.HTTPStatusError as e:
+        logger.error(f"Model API error: {e.response.status_code} - {e.response.text}")
+        raise HTTPException(
+            status_code=e.response.status_code,
+            detail=f"Model API error: {e.response.text}"
+        )
+    except httpx.RequestError as e:
+        logger.error(f"Model API request error: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to connect to model API: {str(e)}"
+        )
+    except Exception as e:
+        logger.error(f"Unexpected error in direct model access: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Internal error: {str(e)}"
+        )
+
+
+@router.get("/model/usage")
+async def get_model_usage(
+    request: Request,
+    auth_context: dict = Depends(verify_model_api_key),
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+):
+    """
+    Get model usage statistics for the authenticated tenant.
+
+    Query parameters:
+    - start_date: Start date (YYYY-MM-DD format, optional)
+    - end_date: End date (YYYY-MM-DD format, optional)
+
+    Returns usage count for direct model access calls.
+    Note: Direct model access calls are now tracked in detection_results with is_direct_model_access=True
+    """
+    from datetime import datetime
+    from sqlalchemy import cast, Date
+
+    tenant_id = auth_context["tenant_id"]
+
+    db = next(get_admin_db())
+    try:
+        # Build query for direct model access records
+        query = db.query(DetectionResult).filter(
+            DetectionResult.tenant_id == tenant_id,
+            DetectionResult.is_direct_model_access == True
+        )
+
+        # Apply date filters
+        if start_date:
+            try:
+                start = datetime.fromisoformat(start_date)
+                query = query.filter(DetectionResult.created_at >= start)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid start_date format. Use YYYY-MM-DD")
+
+        if end_date:
+            try:
+                end = datetime.fromisoformat(end_date)
+                # Add one day to include the end date
+                from datetime import timedelta
+                end = end + timedelta(days=1)
+                query = query.filter(DetectionResult.created_at < end)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid end_date format. Use YYYY-MM-DD")
+
+        # Get all direct model access records
+        usage_records = query.order_by(DetectionResult.created_at.desc()).all()
+
+        # Group by date
+        from collections import defaultdict
+        usage_by_date = defaultdict(int)
+        for record in usage_records:
+            record_date = record.created_at.date().isoformat()
+            usage_by_date[record_date] += 1
+
+        # Format response
+        usage_data = [
+            {"date": date_str, "request_count": count}
+            for date_str, count in sorted(usage_by_date.items(), reverse=True)
+        ]
+
+        return {
+            "tenant_id": tenant_id,
+            "start_date": start_date,
+            "end_date": end_date,
+            "total_requests": len(usage_records),
+            "usage_by_day": usage_data
+        }
+
+    finally:
+        db.close()
